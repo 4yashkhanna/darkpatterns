@@ -1,0 +1,13 @@
+{
+  "name": "dark-pattern-journey-auditor",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js"
+  },
+  "devDependencies": {
+    "playwright": "^1.60.0"
+  }
+}
