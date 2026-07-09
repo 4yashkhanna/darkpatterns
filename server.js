@@ -822,9 +822,10 @@ async function performTaskJourney(page, audit, steps) {
   const completedActions = ["Opened the target website."];
 
   let currentInspection = steps.at(-1)?.inspection || {};
-  const loginBlocker = detectLoginBlocker(currentInspection, audit.task);
-  if (loginBlocker) {
-    blockers.push(loginBlocker);
+  const landingGate = await resolveLoginGate(page, currentInspection, audit.task, completedActions);
+  currentInspection = landingGate.inspection;
+  if (landingGate.blocker) {
+    blockers.push(landingGate.blocker);
     return assessJourney(steps, blockers, completedActions);
   }
 
@@ -842,8 +843,9 @@ async function performTaskJourney(page, audit, steps) {
     await captureStep(page, audit, steps, "Offer discovery", "Opened an offers/deals entry point relevant to the task.");
     completedActions.push("Opened an offers/deals entry point.");
     currentInspection = steps.at(-1)?.inspection || {};
-    const offersLoginBlocker = detectLoginBlocker(currentInspection, audit.task);
-    if (offersLoginBlocker) return assessJourney(steps, blockers.concat(offersLoginBlocker), completedActions);
+    const offersGate = await resolveLoginGate(page, currentInspection, audit.task, completedActions);
+    currentInspection = offersGate.inspection;
+    if (offersGate.blocker) return assessJourney(steps, blockers.concat(offersGate.blocker), completedActions);
   }
 
   if (task.query) {
@@ -860,8 +862,9 @@ async function performTaskJourney(page, audit, steps) {
     await captureStep(page, audit, steps, "Task search", `Searched for "${task.query}" using the site's own search control.`);
     completedActions.push(`Searched for "${task.query}".`);
     currentInspection = steps.at(-1)?.inspection || {};
-    const searchLoginBlocker = detectLoginBlocker(currentInspection, audit.task);
-    if (searchLoginBlocker) return assessJourney(steps, blockers.concat(searchLoginBlocker), completedActions);
+    const searchGate = await resolveLoginGate(page, currentInspection, audit.task, completedActions);
+    currentInspection = searchGate.inspection;
+    if (searchGate.blocker) return assessJourney(steps, blockers.concat(searchGate.blocker), completedActions);
 
     const openedResult = await clickRelevantResult(page, task.query);
     if (!openedResult) {
@@ -924,6 +927,7 @@ async function performGeminiGuidedJourney(page, audit, steps) {
   const completedActions = [];
   const blockers = [];
   let stuckCount = 0;
+  let loginDismissAttempts = 0;
 
   for (let iteration = 0; iteration < MAX_ITERATIONS; iteration++) {
     const currentStep = steps.at(-1);
@@ -933,13 +937,31 @@ async function performGeminiGuidedJourney(page, audit, steps) {
     const image = await fs.readFile(imagePath).catch(() => null);
     if (!image) break;
 
-    // Clickable elements from last inspection
-    const clickables = (currentStep.inspection?.interactive || []).slice(0, 45).map((el, i) => ({
-      i,
-      tag: el.tag,
-      text: el.text.slice(0, 80),
-      href: el.href ? el.href.slice(0, 60) : ""
-    }));
+    // Clickable elements from last inspection. `i` must be assigned before any
+    // filtering so it keeps matching the data-gemini-id set at inspection time.
+    // Anchors with non-navigable hrefs (e.g. Amazon's skip-links whose href is
+    // a literal CSS selector) are dropped — clicking them 404s the journey.
+    // Duplicate (tag, text, href) entries are collapsed so the element budget
+    // isn't exhausted by repeated nav links before content links appear.
+    const seenClickables = new Set();
+    const clickables = (currentStep.inspection?.interactive || [])
+      .map((el, i) => ({
+        i,
+        tag: el.tag,
+        text: el.text.slice(0, 80),
+        href: el.href || "",
+        disabled: el.disabled
+      }))
+      .filter(el => {
+        if (el.disabled || (el.tag === "a" && !isNavigableHref(el.href))) return false;
+        if (!el.text && !el.href) return false;
+        const key = `${el.tag}|${el.text}|${el.href}`;
+        if (seenClickables.has(key)) return false;
+        seenClickables.add(key);
+        return true;
+      })
+      .slice(0, 80)
+      .map(el => ({ i: el.i, tag: el.tag, text: el.text, href: el.href.slice(0, 60) }));
 
     // Text inputs (fetched live so indices are fresh)
     const textInputs = await page.locator(
@@ -978,9 +1000,25 @@ async function performGeminiGuidedJourney(page, audit, steps) {
     }
 
     if (action.type === "blocked") {
+      // Soft-login policy: if the block is login-related, try dismissing the
+      // prompt and continuing as a guest before accepting the block.
+      const loginRelated = /log\s?in|sign\s?in|sign\s?up|credential|password|otp|authenticat|account required/i
+        .test(`${action.reason || ""} ${action.suggestion || ""}`);
+      if (loginRelated && loginDismissAttempts < 2) {
+        loginDismissAttempts++;
+        const dismissed = await dismissLoginPrompt(page).catch(() => false);
+        if (dismissed) {
+          await settle(page);
+          await captureStep(page, audit, steps, "Login prompt dismissed", "Dismissed a login prompt to continue the journey without signing in.");
+          completedActions.push("Dismissed a login prompt and continued without signing in.");
+          continue;
+        }
+      }
       blockers.push({
-        type: "gemini-navigation-blocked",
-        message: action.reason || "Gemini determined the journey cannot continue.",
+        type: loginRelated ? "hard-login-wall" : "gemini-navigation-blocked",
+        message: loginRelated
+          ? `${action.reason || "Login is required to proceed."} A dismiss attempt did not remove the login requirement, so this appears to be a hard login wall.`
+          : (action.reason || "Gemini determined the journey cannot continue."),
         requestedAction: action.suggestion || "Provide credentials or a more specific starting URL."
       });
       break;
@@ -1016,6 +1054,21 @@ async function performGeminiGuidedJourney(page, audit, steps) {
   }
 
   return assessJourney(steps, blockers, completedActions);
+}
+
+// Some sites ship anchors whose href is not a real URL — e.g. Amazon's
+// accessibility skip-links use href=".s-asin a:has(h2)" (a CSS selector) and
+// rely on their own JS to intercept the click. A synthetic click navigates to
+// the literal href and lands on a 404, so such anchors must not be offered to
+// the navigation model.
+function isNavigableHref(href) {
+  if (!href) return true; // plain <a> without href acts like a button
+  if (/^(#|javascript:)/i.test(href)) return true; // in-page / scripted, no navigation
+  if (/\s/.test(href)) return false; // whitespace → selector or junk
+  if (/^(https?:\/\/|\/|\?|\.\/|\.\.\/)/i.test(href)) return true;
+  // Bare relative paths ("page.html", "shop/deals") are fine; anything with
+  // selector syntax (".class", ":has(", "[attr]") is not.
+  return !/^[.:[]/.test(href);
 }
 
 async function askGeminiForNextAction({ task, url, pageText, clickables, textInputs, completedActions, image }) {
@@ -1054,10 +1107,12 @@ async function askGeminiForNextAction({ task, url, pageText, clickables, textInp
     "}",
     "",
     "Rules:",
+    "- Use ONLY [N] indices that literally appear in the clickable list above — never invent an index. If the element you want is not listed, return 'scroll_down' instead.",
     "- Dismiss cookie/consent banners first — prefer reject/decline/necessary only.",
-    "- NEVER click payment, confirm order, or enter real personal data.",
+    "- NEVER click payment, confirm order, or enter real personal data. NEVER enter credentials or attempt to log in.",
     "- Return 'done' when the task journey is complete OR after capturing 4+ meaningful steps.",
-    "- Return 'blocked' if login or credentials are strictly required to proceed.",
+    "- If a login/sign-in popup or modal appears but can be dismissed (a close/✕ button, 'skip', 'not now', 'maybe later', or 'continue as guest' option), click that dismiss option and continue the journey WITHOUT logging in.",
+    "- Return 'blocked' for login ONLY when it is a hard wall: there is no way to dismiss it, or it keeps reappearing and blocks all further progress.",
     "- Return 'scroll_down' if important content is likely below the fold.",
     "- Only return valid JSON, nothing else."
   ].join("\n");
@@ -1081,8 +1136,11 @@ async function executeGeminiAction(page, action, clickables, textInputs) {
   }
 
   if (action.type === "click") {
-    const el = clickables[action.clickIndex];
-    if (!el) throw new Error(`clickIndex ${action.clickIndex} is out of range (${clickables.length} elements).`);
+    // Look up by the [N] label shown to the model (the element's original
+    // inspection index), not by array position — the list is filtered, so
+    // positions and labels no longer coincide.
+    const el = clickables.find(item => item.i === action.clickIndex);
+    if (!el) throw new Error(`clickIndex ${action.clickIndex} does not match any offered element (${clickables.length} offered).`);
     
     // Strategy 1: Target the exact DOM element via unique ID assigned during inspection
     const target = page.locator(`[data-gemini-id="${el.i}"]`).first();
@@ -1109,7 +1167,10 @@ async function executeGeminiAction(page, action, clickables, textInputs) {
   }
 
   if (action.type === "type") {
-    const idx = textInputs[action.inputIndex ?? 0]?.i ?? 0;
+    // Same label-vs-position rule as clicks: [INPUT N] labels carry the
+    // element's original index, so match on `i` rather than array position.
+    const requested = action.inputIndex ?? 0;
+    const idx = (textInputs.find(inp => inp.i === requested) ?? textInputs[0])?.i ?? 0;
     const locator = page.locator(`[data-gemini-input="${idx}"]`).first();
     
     try {
@@ -1148,6 +1209,66 @@ function parseTask(task) {
 
 async function handleInitialInterruptions(page) {
   await clickBestLinkOrButton(page, ["reject all", "decline", "necessary only", "continue without", "skip", "not now", "close"], { avoidDanger: true, quick: true }).catch(() => false);
+}
+
+async function dismissLoginPrompt(page) {
+  let acted = false;
+  await page.keyboard.press("Escape").catch(() => {});
+  await page.waitForTimeout(400);
+
+  acted = await clickBestLinkOrButton(page, [
+    "continue as guest", "continue without", "skip for now", "skip login", "browse as guest",
+    "maybe later", "not now", "no thanks", "remind me later", "skip", "close", "dismiss", "cancel"
+  ], { avoidDanger: true, quick: true }).catch(() => false);
+
+  if (!acted) {
+    const closeSelectors = [
+      "[role=dialog] [aria-label*=close i]",
+      "[class*=modal i] [aria-label*=close i]",
+      "[class*=popup i] [aria-label*=close i]",
+      "[class*=overlay i] [aria-label*=close i]",
+      "[aria-label*=close i]",
+      "[class*=modal i] [class*=close i]",
+      "[class*=popup i] [class*=close i]"
+    ];
+    for (const selector of closeSelectors) {
+      const btn = page.locator(selector).first();
+      if (!(await btn.isVisible().catch(() => false))) continue;
+      await btn.click({ timeout: 1500 }).catch(() => null);
+      acted = true;
+      break;
+    }
+  }
+
+  await page.waitForTimeout(500);
+  return acted;
+}
+
+// Soft-login policy: a login prompt only blocks the journey when it cannot be
+// dismissed. Try to close it and continue as a guest before giving up.
+async function resolveLoginGate(page, inspection, task, completedActions) {
+  let blocker = detectLoginBlocker(inspection, task);
+  if (!blocker) return { blocker: null, inspection };
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await dismissLoginPrompt(page).catch(() => false);
+    const fresh = await inspectCurrentPage(page).catch(() => ({}));
+    const still = detectLoginBlocker(fresh, task);
+    if (!still) {
+      completedActions.push("Dismissed a login prompt and continued the journey without signing in.");
+      return { blocker: null, inspection: fresh };
+    }
+    blocker = still;
+  }
+
+  return {
+    blocker: {
+      ...blocker,
+      type: "hard-login-wall",
+      message: `${blocker.message} The login prompt could not be dismissed, so this appears to be a hard login wall.`
+    },
+    inspection
+  };
 }
 
 async function useSearch(page, query) {

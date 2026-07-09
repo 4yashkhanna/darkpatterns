@@ -23,16 +23,16 @@ Without Playwright or a launchable Chrome/Chromium browser, the app marks the jo
 
 ## AI visual analysis
 
-Set an OpenAI API key to enable screenshot-level vision analysis:
+Set a Gemini API key to enable Gemini-guided navigation, screenshot-level vision analysis, and the mobile viewport pass:
 
 ```bash
-OPENAI_API_KEY=your_key npm start
+GEMINI_API_KEY=your_key npm start
 ```
 
-The default vision model is `gpt-5.4-mini`. Override it with:
+The default vision model is `gemini-3.1-flash-lite`. Override it with:
 
 ```bash
-OPENAI_VISION_MODEL=gpt-5.5 OPENAI_API_KEY=your_key npm start
+GEMINI_VISION_MODEL=gemini-3.1-pro GEMINI_API_KEY=your_key npm start
 ```
 
 If no key is set, the app clearly marks AI vision as disabled and uses only deterministic DOM, text, visual-geometry, accessibility, deep-code, and flow heuristics.
@@ -41,6 +41,7 @@ If no key is set, the app clearly marks AI vision as disabled and uses only dete
 
 - Captures a task-oriented journey from a URL.
 - Marks journey integrity as complete, partial, or blocked. If the task cannot proceed because of login, unclear navigation, missing search, or a conversion boundary, the report says so instead of inventing screenshots.
+- Treats login prompts as soft by default: dismissable login popups are closed (✕, "skip", "not now", "continue as guest") and the journey continues without signing in. Only an undismissable hard login wall blocks the journey.
 - Stops before payment, order confirmation, or irreversible account actions.
 - Flags 30+ KPMG-style dark-pattern rules across interface interference, obstruction, sneaking, forced action, nagging, scarcity/urgency, social pressure, privacy zuckering, confirmshaming, misdirection, and accessibility cross-mapping.
 - Supports `critical`, `high`, `medium`, and `low` severity.
