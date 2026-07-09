@@ -13,8 +13,19 @@ const manipulationScoreEl = document.querySelector("#manipulation-score");
 const regulationRisksEl = document.querySelector("#regulation-risks");
 const journeyCardEl = document.querySelector("#journey-card");
 const visionCardEl = document.querySelector("#vision-card");
+const viewportTabsEl = document.querySelector("#viewport-tabs");
 
 let activePoll = null;
+let viewMode = "desktop";
+let lastAudit = null;
+
+viewportTabsEl.addEventListener("click", event => {
+  const tab = event.target.closest(".viewport-tab");
+  if (!tab || tab.dataset.view === viewMode) return;
+  viewMode = tab.dataset.view;
+  viewportTabsEl.querySelectorAll(".viewport-tab").forEach(btn => btn.classList.toggle("active", btn === tab));
+  if (lastAudit) renderTimeline(lastAudit);
+});
 
 form.addEventListener("submit", async event => {
   event.preventDefault();
@@ -61,6 +72,8 @@ function renderLoading(message) {
   summaryEl.textContent = "The browser agent is preparing the journey.";
   findingsEl.innerHTML = "";
   timelineEl.innerHTML = "";
+  viewportTabsEl.hidden = true;
+  lastAudit = null;
   stepsCountEl.textContent = "0";
   findingsCountEl.textContent = "0";
   riskLabelEl.textContent = "Running";
@@ -91,27 +104,8 @@ function renderAudit(audit) {
     summaryEl.textContent = audit.errors?.[0] || "Capturing screenshots and scanning the journey.";
   }
 
-  const steps = audit.steps || [];
-  const findings = audit.findings || [];
-
-  // Map findings to the step they were observed on. Mobile-pass findings have
-  // their own screenshots (not in the desktop timeline), so they get their own
-  // group cards. Anything left unmatched falls back to the flat list on top.
-  const mobileFindings = findings.filter(f => f.detect === "ai-vision-mobile");
-  const desktopFindings = findings.filter(f => f.detect !== "ai-vision-mobile");
-  const stepIndexes = new Set(steps.map(step => step.index));
-  const orphanFindings = desktopFindings.filter(f => !stepIndexes.has(f.step));
-  const findingsByStep = new Map();
-  for (const finding of desktopFindings) {
-    if (!stepIndexes.has(finding.step)) continue;
-    if (!findingsByStep.has(finding.step)) findingsByStep.set(finding.step, []);
-    findingsByStep.get(finding.step).push(finding);
-  }
-
-  findingsEl.innerHTML = orphanFindings.map(renderFinding).join("");
-  timelineEl.innerHTML =
-    steps.map(step => renderStep(step, findingsByStep.get(step.index) || [])).join("") +
-    renderMobileGroups(mobileFindings);
+  lastAudit = audit;
+  renderTimeline(audit);
 
   if (audit.errors?.length) {
     summaryEl.insertAdjacentHTML("beforeend", `<div class="note">${escapeHtml(audit.errors.join(" "))}</div>`);
@@ -140,26 +134,63 @@ function renderFinding(finding) {
   `;
 }
 
-function renderStep(step, findings = []) {
+function renderTimeline(audit) {
+  const steps = audit.steps || [];
+  const findings = audit.findings || [];
+
+  viewportTabsEl.hidden = steps.length === 0;
+
+  // Findings are mapped to the step they were observed on, split by viewport:
+  // the Desktop tab shows heuristic + desktop-vision findings, the Mobile tab
+  // shows the mobile replay screenshots with mobile-only findings. Anything
+  // that references a step not in the timeline falls back to the flat list.
+  const stepIndexes = new Set(steps.map(step => step.index));
+  const orphanFindings = findings.filter(f => !stepIndexes.has(f.step));
+  const wantMobile = viewMode === "mobile";
+  const findingsByStep = new Map();
+  for (const finding of findings) {
+    if (!stepIndexes.has(finding.step)) continue;
+    if ((finding.detect === "ai-vision-mobile") !== wantMobile) continue;
+    if (!findingsByStep.has(finding.step)) findingsByStep.set(finding.step, []);
+    findingsByStep.get(finding.step).push(finding);
+  }
+
+  findingsEl.innerHTML = orphanFindings.map(renderFinding).join("");
+  timelineEl.innerHTML = steps.map(step => renderStep(step, findingsByStep.get(step.index) || [], audit)).join("");
+}
+
+function renderStep(step, findings = [], audit = {}) {
+  const mobile = viewMode === "mobile";
+  const screenshot = mobile ? step.mobileScreenshot : step.screenshot;
+  const media = screenshot
+    ? `<img src="${escapeHtml(screenshot)}" alt="${mobile ? "Mobile" : "Desktop"} screenshot for step ${step.index}">`
+    : `<div class="step-media-empty">${escapeHtml(mobileEmptyNote(audit))}</div>`;
   return `
-    <article class="step-card">
+    <article class="step-card${mobile ? " mobile" : ""}">
       <div class="step-media">
-        <img src="${step.screenshot}" alt="Screenshot for step ${step.index}">
+        ${media}
       </div>
       <div class="step-body">
-        <div class="step-index">Step ${step.index}${renderStepBadge(findings)}</div>
+        <div class="step-index">Step ${step.index}${mobile ? " · Mobile 390×844" : ""}${renderStepBadge(findings, mobile)}</div>
         <h3>${escapeHtml(step.title)}</h3>
         <p>${escapeHtml(step.action)}</p>
         ${step.blocker ? `<div class="step-blocker">${escapeHtml(step.blocker)}</div>` : ""}
-        <a href="${escapeHtml(step.screenshot)}" target="_blank" rel="noreferrer">Open screenshot</a>
+        ${screenshot ? `<a href="${escapeHtml(screenshot)}" target="_blank" rel="noreferrer">Open screenshot</a>` : ""}
         ${renderStepFindings(findings)}
       </div>
     </article>
   `;
 }
 
-function renderStepBadge(findings) {
-  if (!findings.length) return `<span class="step-badge clean">No findings</span>`;
+function mobileEmptyNote(audit) {
+  const mobile = audit.mobile || {};
+  if (mobile.enabled === false) return mobile.note || "Set GEMINI_API_KEY to enable the mobile viewport pass.";
+  if (["queued", undefined].includes(mobile.status) || audit.status === "running") return "Mobile capture runs after the desktop journey finishes.";
+  return "No mobile capture was possible for this step.";
+}
+
+function renderStepBadge(findings, mobile = false) {
+  if (!findings.length) return `<span class="step-badge clean">No ${mobile ? "mobile " : ""}findings</span>`;
   const worst = ["critical", "high", "medium", "low"].find(level => findings.some(f => f.severity === level)) || "low";
   return `<span class="step-badge ${worst}">${findings.length} finding${findings.length === 1 ? "" : "s"}</span>`;
 }
@@ -167,30 +198,6 @@ function renderStepBadge(findings) {
 function renderStepFindings(findings) {
   if (!findings.length) return "";
   return `<div class="step-findings">${findings.map(renderFinding).join("")}</div>`;
-}
-
-function renderMobileGroups(findings) {
-  if (!findings.length) return "";
-  const byScreenshot = new Map();
-  for (const finding of findings) {
-    const key = finding.screenshot || "mobile";
-    if (!byScreenshot.has(key)) byScreenshot.set(key, []);
-    byScreenshot.get(key).push(finding);
-  }
-  return Array.from(byScreenshot.entries()).map(([screenshot, group], index) => `
-    <article class="step-card mobile">
-      <div class="step-media">
-        <img src="${escapeHtml(screenshot)}" alt="Mobile screenshot ${index + 1}">
-      </div>
-      <div class="step-body">
-        <div class="step-index">Mobile viewport${renderStepBadge(group)}</div>
-        <h3>Mobile pass (390×844)</h3>
-        <p>Mobile-specific findings from the Gemini viewport analysis.</p>
-        <a href="${escapeHtml(screenshot)}" target="_blank" rel="noreferrer">Open screenshot</a>
-        ${renderStepFindings(group)}
-      </div>
-    </article>
-  `).join("");
 }
 
 function statusText(audit) {

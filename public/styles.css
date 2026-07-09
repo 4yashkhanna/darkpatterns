@@ -524,13 +524,58 @@ dd {
   border-top: 1px dashed var(--line);
 }
 
+.viewport-tabs {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 14px;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 0;
+}
+
+.viewport-tab {
+  min-height: 40px;
+  border: 1px solid var(--line);
+  border-bottom: none;
+  border-radius: 8px 8px 0 0;
+  padding: 0 18px;
+  background: #f8fafc;
+  color: var(--muted);
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.viewport-tab.active {
+  background: var(--accent-strong);
+  border-color: var(--accent-strong);
+  color: #fff;
+}
+
 .step-card.mobile .step-media {
+  display: block;
   background: #eef2f7;
 }
 
 .step-card.mobile .step-media img {
-  object-fit: contain;
+  /* Full-page mobile captures are extremely tall — crop to the top of the
+     page at phone width instead of shrinking to an unreadable strip. */
+  display: block;
+  width: 100%;
+  max-width: 390px;
+  height: 460px;
+  max-height: none;
+  margin: 0 auto;
+  object-fit: cover;
+  object-position: top center;
   background: #eef2f7;
+}
+
+.step-media-empty {
+  display: grid;
+  place-items: center;
+  min-height: 230px;
+  padding: 20px;
+  color: var(--muted);
+  text-align: center;
 }
 
 @media (max-width: 980px) {

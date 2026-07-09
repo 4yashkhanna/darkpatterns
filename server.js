@@ -1827,7 +1827,18 @@ async function runMobilePass(audit) {
     };
   }
 
+  const journeySteps = audit.steps || [];
+  if (!journeySteps.length) {
+    return {
+      findings: [],
+      meta: { enabled: true, status: "skipped", steps: 0, note: "No desktop steps were captured, so the mobile pass had nothing to replay." }
+    };
+  }
+
   let browser;
+  // Replay each desktop journey step's URL in a mobile viewport so the report
+  // can show step N on desktop and mobile side by side. Consecutive steps that
+  // share a URL (scrolls, in-place actions) reuse the previous capture.
   const mobileSteps = [];
   const dir = path.join(auditDir, audit.id);
 
@@ -1845,24 +1856,44 @@ async function runMobilePass(audit) {
     });
     const page = await context.newPage();
 
-    await page.goto(audit.url, { waitUntil: "domcontentloaded", timeout: 45_000 });
-    await page.waitForLoadState("networkidle", { timeout: 10_000 }).catch(() => {});
-    await handleInitialInterruptions(page);
-
-    // Capture mobile above-the-fold
-    const filename1 = `mobile-step-01.png`;
-    await page.screenshot({ path: path.join(dir, filename1), fullPage: false });
-    const text1 = await page.locator("body").innerText({ timeout: 5000 }).catch(() => "");
-    mobileSteps.push({ index: 1, title: "Mobile landing (above fold)", screenshot: `/audits/${audit.id}/${filename1}`, text: text1.slice(0, 20_000) });
-
-    // Scroll and capture below-the-fold
-    await page.evaluate(() => window.scrollBy(0, window.innerHeight));
-    await page.waitForTimeout(600);
-    const filename2 = `mobile-step-02.png`;
-    await page.screenshot({ path: path.join(dir, filename2), fullPage: false });
-    const text2 = await page.locator("body").innerText({ timeout: 5000 }).catch(() => "");
-    mobileSteps.push({ index: 2, title: "Mobile landing (below fold)", screenshot: `/audits/${audit.id}/${filename2}`, text: text2.slice(0, 20_000) });
-
+    let lastUrl = null;
+    let lastCapture = null;
+    for (const step of journeySteps) {
+      try {
+        if (!step.url) continue;
+        if (step.url === lastUrl && lastCapture) {
+          step.mobileScreenshot = lastCapture.screenshot;
+          continue;
+        }
+        await page.goto(step.url, { waitUntil: "domcontentloaded", timeout: 45_000 });
+        await page.waitForLoadState("networkidle", { timeout: 10_000 }).catch(() => {});
+        if (mobileSteps.length === 0) await handleInitialInterruptions(page);
+        const filename = `mobile-step-${String(step.index).padStart(2, "0")}.png`;
+        await page.screenshot({ path: path.join(dir, filename), fullPage: true });
+        const text = await page.locator("body").innerText({ timeout: 5000 }).catch(() => "");
+        const capture = {
+          index: step.index,
+          title: `Step ${step.index} on mobile — ${step.title}`,
+          url: step.url,
+          screenshot: `/audits/${audit.id}/${filename}`,
+          text: text.slice(0, 20_000)
+        };
+        step.mobileScreenshot = capture.screenshot;
+        mobileSteps.push(capture);
+        lastUrl = step.url;
+        lastCapture = capture;
+      } catch (error) {
+        // A single unreachable step should not sink the whole mobile pass.
+        lastUrl = null;
+        lastCapture = null;
+      }
+    }
+    if (!mobileSteps.length) {
+      return {
+        findings: [],
+        meta: { enabled: true, status: "failed", steps: 0, note: "Mobile pass failed: no journey step URL could be captured in the mobile viewport." }
+      };
+    }
   } catch (error) {
     return {
       findings: [],
@@ -1881,7 +1912,7 @@ async function runMobilePass(audit) {
       if (!image) continue;
 
       const inputText = [
-        "You are auditing a MOBILE website screenshot (390px wide, iPhone viewport) for dark patterns.",
+        "You are auditing a full-page MOBILE website screenshot (390px wide, iPhone viewport) for dark patterns.",
         "Focus specifically on mobile-only issues: push notification prompts blocking content, app install banners, touch targets under 44x44px, consent buttons above the fold vs reject hidden below, sticky bars eating screen space, text too small to read.",
         "Return only JSON matching: {\"findings\":[{\"title\":\"\",\"category\":\"interface-interference|obstruction|sneaking|forced-action|nagging|scarcity-urgency|social-pressure|privacy-zuckering|confirmshaming|misdirection\",\"severity\":\"critical|high|medium|low\",\"evidence\":\"plain-language visual evidence\",\"why\":\"why this harms mobile users\",\"recommendation\":\"specific fix\",\"regulation\":[],\"principle\":\"informed-consent|symmetry-of-choice|transparency|user-autonomy|accessibility-clarity\",\"confidence\":\"high|medium|low\"}]}",
         "Do not repeat desktop findings. Only flag issues specific to or worse on mobile. Return empty findings array if nothing mobile-specific is found.",

@@ -47,6 +47,7 @@ If no key is set, the app clearly marks AI vision as disabled and uses only dete
 - Supports `critical`, `high`, `medium`, and `low` severity.
 - Adds regulation tags, ethical principle tags, ethics score, consent integrity, choice symmetry, and manipulation index.
 - Runs text, DOM, visual heuristic, deep-code, accessibility, and interaction-flow scans for every captured journey step.
+- Replays every journey step in a 390×844 mobile viewport and lets you switch the report between Desktop and Mobile tabs to compare each step across viewports, with mobile-specific findings mapped to their step.
 - Stores only real captured screenshots in `audits/<audit-id>/`.
 
 ## Next steps
